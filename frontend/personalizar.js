@@ -96,7 +96,7 @@ function iniciarApp() {
   ajustarTamano();
 
   scene = new THREE.Scene();
-  scene.background = new THREE.Color(0xf0f0f0);
+  scene.background = crearFondoDegradado();
 
   camera = new THREE.PerspectiveCamera(40, left.clientWidth / left.clientHeight, 0.01, 100);
   camera.position.set(0, 0.1, 2.2);
@@ -156,6 +156,20 @@ function ajustarTamano() {
     camera.aspect = left.clientWidth / left.clientHeight;
     camera.updateProjectionMatrix();
   }
+}
+
+function crearFondoDegradado() {
+  const c = document.createElement("canvas");
+  c.width = 512; c.height = 512;
+  const ctx = c.getContext("2d");
+  const g = ctx.createRadialGradient(256, 230, 40, 256, 256, 380);
+  g.addColorStop(0, "#d4d8de");   // centro
+  g.addColorStop(1, "#9aa1ab");   // orillas
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 512, 512);
+  const tex = new THREE.CanvasTexture(c);
+  tex.encoding = THREE.sRGBEncoding;
+  return tex;
 }
 
 // ── Cargar modelo GLB ─────────────────────────────────────────
@@ -707,10 +721,16 @@ document.getElementById("pfBtnEliminar").addEventListener("click", () => {
 
 // ── Color de prenda ───────────────────────────────────────────
 function aplicarColorAlModelo(modelo, hex) {
-  const col = new THREE.Color(hex);
+  const col = new THREE.Color(hex).convertSRGBToLinear();
   (modelo.userData.meshes || []).forEach(mesh => {
     const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-    mats.forEach(mat => { mat.color.set(col); mat.map = null; mat.needsUpdate = true; });
+    mats.forEach(mat => {
+      mat.color.set(col);
+      mat.map = null;
+      mat.metalness = 0;
+      mat.roughness = 0.8;
+      mat.needsUpdate = true;
+    });
   });
 }
 

@@ -37,7 +37,7 @@ async function dibujarEncabezado(doc, nombreConj, pageW, margin) {
     await new Promise(function(res, rej) {
       tmpImg.onload = res;
       tmpImg.onerror = rej;
-      tmpImg.src = "img/LogoDoxa.jpeg";
+      tmpImg.src = "img/LogoDoxa.webp";
     });
     var asp   = tmpImg.naturalWidth / tmpImg.naturalHeight;
     var logoH = 20;
@@ -45,10 +45,10 @@ async function dibujarEncabezado(doc, nombreConj, pageW, margin) {
     // Fondo blanco redondeado detrás del logo
     doc.setFillColor(255, 255, 255);
     doc.roundedRect(margin - 1, 3, logoW + 4, logoH + 2, 2, 2, "F");
-    doc.addImage("img/LogoDoxa.jpeg", "JPEG", margin, 4, logoW, logoH);
+    doc.addImage("img/LogoDoxa.webp", "JPEG", margin, 4, logoW, logoH);
     textX = margin + logoW + 8;
   } catch(e) {
-    console.warn("No se pudo cargar LogoDoxa.jpeg en el encabezado:", e);
+    console.warn("No se pudo cargar LogoDoxa.webp en el encabezado:", e);
   }
 
   // ── Textos del encabezado ─────────────────────────────────
