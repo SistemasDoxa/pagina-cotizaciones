@@ -83,6 +83,15 @@ app.use(cors({
 }));
 app.use(express.json({ limit: "15mb" }));
 
+// Catálogos alojados en Shopify (no gastan ancho de banda de Render)
+const CATALOGOS = {
+  "/catalogos/Catalogo-Genesis-26-27.pdf":
+    "https://cdn.shopify.com/s/files/1/0364/6606/5452/files/Catalogo-Genesis-26-27.pdf?v=1796852160",
+};
+app.get(Object.keys(CATALOGOS), (req, res) => {
+  res.redirect(301, CATALOGOS[req.path]);
+});
+
 // Servir el frontend estático
 // Imágenes y modelos 3D se guardan 7 días en el navegador del visitante
 app.use(express.static(path.join(__dirname, "../frontend"), {
