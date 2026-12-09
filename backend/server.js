@@ -9,6 +9,8 @@ const cors         = require("cors");
 const admin        = require("firebase-admin");
 const path         = require("path");
 const { Resend } = require("resend");
+const rateLimit    = require("express-rate-limit");
+const compression  = require("compression");
 
 // ── Cliente Resend ───────────────────────────────────────────
 const resend = new Resend(process.env.RESEND_API_KEY);
@@ -26,6 +28,54 @@ const db = admin.firestore();
 const app  = express();
 const PORT = process.env.PORT || 3001;
 
+// IP real del visitante (Render pasa la petición por su proxy)
+app.set("trust proxy", true);
+
+// ── Registro de visitas ──────────────────────────────────────
+// Cada petición aparece en Render → Logs. Busca "[VISITA]".
+app.use((req, res, next) => {
+  const inicio = Date.now();
+  res.on("finish", () => {
+    console.log(
+      `[VISITA] ${req.ip} ${req.method} ${req.originalUrl} ${res.statusCode} ` +
+      `${res.getHeader("content-length") || "-"}b ${Date.now() - inicio}ms ` +
+      `"${req.get("user-agent") || "-"}"`
+    );
+  });
+  next();
+});
+
+// ── Bloqueo de bots que no necesitas ─────────────────────────
+// Crawlers de IA y de SEO que descargan todo sin traerte clientes.
+// Google y Bing NO están en la lista, así que tu página sigue apareciendo en buscadores.
+const BOTS_BLOQUEADOS = /GPTBot|ChatGPT-User|ClaudeBot|anthropic-ai|CCBot|Bytespider|Amazonbot|PetalBot|AhrefsBot|SemrushBot|MJ12bot|DotBot|DataForSeoBot|Barkrowler|meta-externalagent|ImagesiftBot|Diffbot|Timpibot/i;
+app.use((req, res, next) => {
+  if (BOTS_BLOQUEADOS.test(req.get("user-agent") || "")) {
+    return res.status(403).end();
+  }
+  next();
+});
+
+// ── Límite de peticiones por IP ──────────────────────────────
+const sinAvisoProxy = { validate: { trustProxy: false } };
+
+// Toda la API: máximo 100 peticiones por minuto por IP
+app.use("/api/", rateLimit({ windowMs: 60 * 1000, max: 100, ...sinAvisoProxy }));
+
+// Envío de pedidos: máximo 5 cada 15 minutos por IP
+app.use("/api/pedidos", rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  message: { error: "Demasiadas solicitudes, intenta más tarde." },
+  ...sinAvisoProxy,
+}));
+
+// ── Compresión (HTML, CSS, JS, JSON y modelos 3D .glb) ───────
+app.use(compression({
+  filter: (req, res) =>
+    /\.glb$/i.test(req.path) || compression.filter(req, res),
+}));
+
 // ── Middleware ───────────────────────────────────────────────
 app.use(cors({
   origin: process.env.FRONTEND_ORIGIN || "*",
@@ -34,12 +84,30 @@ app.use(cors({
 app.use(express.json({ limit: "15mb" }));
 
 // Servir el frontend estático
-app.use(express.static(path.join(__dirname, "../frontend")));
+// Imágenes y modelos 3D se guardan 7 días en el navegador del visitante
+app.use(express.static(path.join(__dirname, "../frontend"), {
+  setHeaders: (res, filePath) => {
+    if (/\.(webp|glb|png|jpe?g|svg|ico)$/i.test(filePath)) {
+      res.setHeader("Cache-Control", "public, max-age=604800");
+    }
+  },
+}));
 
 // ── Helpers ──────────────────────────────────────────────────
 function snap2arr(snapshot) {
   return snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
 }
+
+// Evita que alguien meta HTML o enlaces falsos en los correos
+function esc(valor) {
+  return String(valor ?? "")
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+
+// Colecciones de Firestore que NUNCA se pueden leer desde la página
+// (contienen datos personales de clientes)
+const COLECCIONES_PRIVADAS = ["pedidos"];
 
 // ── Bloque HTML del encabezado rojo compartido ───────────────
 const headerCorreo = `
@@ -58,6 +126,9 @@ const footerCorreo = `
 // GET /api/catalogo/:coleccion
 app.get("/api/catalogo/:coleccion", async (req, res) => {
   try {
+    if (COLECCIONES_PRIVADAS.includes(req.params.coleccion)) {
+      return res.status(403).json({ error: "No permitido" });
+    }
     const snap = await db.collection(req.params.coleccion).get();
     res.json(snap2arr(snap));
   } catch (err) {
@@ -133,6 +204,17 @@ app.post("/api/pedidos", async (req, res) => {
 
     const ref = await db.collection("pedidos").add(pedido);
 
+    // Versión segura de los datos para insertarlos en el HTML del correo
+    const p = {
+      nombre:         esc(pedido.nombre),
+      email:          esc(pedido.email),
+      telefono:       esc(pedido.telefono),
+      nota:           esc(pedido.nota),
+      nombreConjunto: esc(pedido.nombreConjunto),
+      tela:           esc(pedido.tela),
+      trabajo:        esc(pedido.trabajo),
+    };
+
     // ── Enviar correo automático ─────────────────────────────
     try {
       const { pdfBase64, logoBase64 } = req.body;
@@ -143,28 +225,28 @@ app.post("/api/pedidos", async (req, res) => {
 
         // Correo simple para el formulario general de contacto
         subject        = "Doxa Deportes — Recibimos tu mensaje";
-        subjectInterno = `[Nuevo contacto] ${pedido.nombre}`;
+        subjectInterno = `[Nuevo contacto] ${p.nombre}`;
 
         htmlCorreo = `
           <div style="font-family:Arial,sans-serif;max-width:600px;margin:auto">
             ${headerCorreo}
             <div style="padding:28px 24px">
-              <p style="font-size:15px">Hola <strong>${pedido.nombre}</strong>,</p>
+              <p style="font-size:15px">Hola <strong>${p.nombre}</strong>,</p>
               <p style="color:#444">Recibimos tu mensaje. En breve un asesor de Doxa se pondrá en contacto contigo.</p>
 
               <div style="background:#f9f9f9;border-left:4px solid #c0392b;padding:14px 18px;margin:20px 0;border-radius:4px">
                 <p style="margin:0 0 6px;font-size:13px;color:#888;text-transform:uppercase;letter-spacing:.05em">Tu mensaje</p>
-                <p style="margin:0;color:#222;font-size:15px">${pedido.nota}</p>
+                <p style="margin:0;color:#222;font-size:15px">${p.nota}</p>
               </div>
 
               <table style="border-collapse:collapse;width:100%;margin-top:8px">
                 <tr>
                   <td style="padding:6px 12px;border:1px solid #ddd;color:#666;width:40%"><strong>Teléfono</strong></td>
-                  <td style="padding:6px 12px;border:1px solid #ddd">${pedido.telefono}</td>
+                  <td style="padding:6px 12px;border:1px solid #ddd">${p.telefono}</td>
                 </tr>
                 <tr>
                   <td style="padding:6px 12px;border:1px solid #ddd;color:#666"><strong>Correo</strong></td>
-                  <td style="padding:6px 12px;border:1px solid #ddd">${pedido.email}</td>
+                  <td style="padding:6px 12px;border:1px solid #ddd">${p.email}</td>
                 </tr>
               </table>
 
@@ -176,28 +258,28 @@ app.post("/api/pedidos", async (req, res) => {
       } else {
 
         // Correo completo de cotización (comportamiento original)
-        subject        = `Doxa Deportes — Cotización recibida: ${pedido.nombreConjunto}`;
-        subjectInterno = `[Nuevo pedido] ${pedido.nombreConjunto} — ${pedido.nombre}`;
+        subject        = `Doxa Deportes — Cotización recibida: ${p.nombreConjunto}`;
+        subjectInterno = `[Nuevo pedido] ${p.nombreConjunto} — ${p.nombre}`;
 
         const tallasHTML = Object.entries(pedido.tallas)
           .map(([t, c]) => `<tr>
-            <td style="padding:5px 12px;border:1px solid #ddd">Talla ${t}</td>
-            <td style="padding:5px 12px;border:1px solid #ddd">${c} pieza${c > 1 ? "s" : ""}</td>
+            <td style="padding:5px 12px;border:1px solid #ddd">Talla ${esc(t)}</td>
+            <td style="padding:5px 12px;border:1px solid #ddd">${esc(c)} pieza${c > 1 ? "s" : ""}</td>
           </tr>`).join("");
 
         htmlCorreo = `
           <div style="font-family:Arial,sans-serif;max-width:600px;margin:auto">
             ${headerCorreo}
             <div style="padding:24px">
-              <p>Hola <strong>${pedido.nombre}</strong>,</p>
+              <p>Hola <strong>${p.nombre}</strong>,</p>
               <p>Recibimos tu cotización. Aquí está el resumen:</p>
               <table style="border-collapse:collapse;width:100%">
                 <tr><td style="padding:5px 12px;border:1px solid #ddd"><strong>Conjunto</strong></td>
-                    <td style="padding:5px 12px;border:1px solid #ddd">${pedido.nombreConjunto}</td></tr>
+                    <td style="padding:5px 12px;border:1px solid #ddd">${p.nombreConjunto}</td></tr>
                 <tr><td style="padding:5px 12px;border:1px solid #ddd"><strong>Tela</strong></td>
-                    <td style="padding:5px 12px;border:1px solid #ddd">${pedido.tela}</td></tr>
+                    <td style="padding:5px 12px;border:1px solid #ddd">${p.tela}</td></tr>
                 <tr><td style="padding:5px 12px;border:1px solid #ddd"><strong>Trabajo</strong></td>
-                    <td style="padding:5px 12px;border:1px solid #ddd">${pedido.trabajo}</td></tr>
+                    <td style="padding:5px 12px;border:1px solid #ddd">${p.trabajo}</td></tr>
                 ${tallasHTML}
                 <tr><td style="padding:5px 12px;border:1px solid #ddd"><strong>Total piezas</strong></td>
                     <td style="padding:5px 12px;border:1px solid #ddd">${pedido.totalPiezas}</td></tr>
@@ -209,9 +291,9 @@ app.post("/api/pedidos", async (req, res) => {
                 ` : ""}
                 ${pedido.nota ? `
                 <tr><td style="padding:5px 12px;border:1px solid #ddd"><strong>Nota</strong></td>
-                    <td style="padding:5px 12px;border:1px solid #ddd">${pedido.nota}</td></tr>` : ""}
+                    <td style="padding:5px 12px;border:1px solid #ddd">${p.nota}</td></tr>` : ""}
               </table>
-              <p style="margin-top:20px">En breve nos pondremos en contacto al número <strong>${pedido.telefono}</strong>.</p>
+              <p style="margin-top:20px">En breve nos pondremos en contacto al número <strong>${p.telefono}</strong>.</p>
               <p>¡Gracias por confiar en Doxa Deportes!</p>
             </div>
             ${footerCorreo}
@@ -259,7 +341,7 @@ app.post("/api/pedidos", async (req, res) => {
           from:        `Doxa Web <sistema@cotizaciones.doxadeportes.com>`,
           to:          process.env.MAIL_INTERNO,
           subject:     subjectInterno,
-          html:        `<p><strong>ID Firestore:</strong> ${ref.id}</p><p><strong>Teléfono:</strong> ${pedido.telefono}</p>` + htmlCorreo,
+          html:        `<p><strong>ID Firestore:</strong> ${ref.id}</p><p><strong>Teléfono:</strong> ${p.telefono}</p>` + htmlCorreo,
           attachments: resendAttachments,
         });
       }
